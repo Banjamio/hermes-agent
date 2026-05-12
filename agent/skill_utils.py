@@ -118,6 +118,63 @@ def skill_matches_platform(frontmatter: Dict[str, Any]) -> bool:
 # ── Disabled skills ───────────────────────────────────────────────────────
 
 
+def _load_skills_config() -> dict:
+    """Read the ``skills`` section from config.yaml without heavy imports."""
+    config_path = get_config_path()
+    if not config_path.exists():
+        return {}
+    try:
+        parsed = yaml_load(config_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.debug("Could not read skill config %s: %s", config_path, e)
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    skills_cfg = parsed.get("skills")
+    return skills_cfg if isinstance(skills_cfg, dict) else {}
+
+
+def _resolve_skill_platform(platform: str | None = None) -> str:
+    """Resolve the active platform for platform-scoped skill config."""
+    from gateway.session_context import get_session_env
+    return (
+        platform
+        or os.getenv("HERMES_PLATFORM")
+        or get_session_env("HERMES_SESSION_PLATFORM")
+        or ""
+    )
+
+
+def _normalize_string_set(values) -> Set[str]:
+    if values is None:
+        return set()
+    if isinstance(values, str):
+        values = [values]
+    return {str(v).strip() for v in values if str(v).strip()}
+
+
+def _platform_scoped_skill_names(skills_cfg: dict, key: str, platform: str | None = None) -> Set[str]:
+    """Read a skill-name set from either a platform map or global list.
+
+    Supported shapes:
+      skills:
+        <key>:
+          telegram: [skill-a]
+          cli: [skill-b]
+
+    Or, for global use:
+      skills:
+        <key>: [skill-a, skill-b]
+    """
+    values = skills_cfg.get(key)
+    resolved_platform = _resolve_skill_platform(platform)
+    if isinstance(values, dict):
+        if resolved_platform and resolved_platform in values:
+            return _normalize_string_set(values.get(resolved_platform))
+        return _normalize_string_set(values.get("global"))
+    return _normalize_string_set(values)
+
+
 def get_disabled_skill_names(platform: str | None = None) -> Set[str]:
     """Read disabled skill names from config.yaml.
 
@@ -130,27 +187,8 @@ def get_disabled_skill_names(platform: str | None = None) -> Set[str]:
     Reads the config file directly (no CLI config imports) to stay
     lightweight.
     """
-    config_path = get_config_path()
-    if not config_path.exists():
-        return set()
-    try:
-        parsed = yaml_load(config_path.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.debug("Could not read skill config %s: %s", config_path, e)
-        return set()
-    if not isinstance(parsed, dict):
-        return set()
-
-    skills_cfg = parsed.get("skills")
-    if not isinstance(skills_cfg, dict):
-        return set()
-
-    from gateway.session_context import get_session_env
-    resolved_platform = (
-        platform
-        or os.getenv("HERMES_PLATFORM")
-        or get_session_env("HERMES_SESSION_PLATFORM")
-    )
+    skills_cfg = _load_skills_config()
+    resolved_platform = _resolve_skill_platform(platform)
     if resolved_platform:
         platform_disabled = (skills_cfg.get("platform_disabled") or {}).get(
             resolved_platform
@@ -160,12 +198,14 @@ def get_disabled_skill_names(platform: str | None = None) -> Set[str]:
     return _normalize_string_set(skills_cfg.get("disabled"))
 
 
-def _normalize_string_set(values) -> Set[str]:
-    if values is None:
-        return set()
-    if isinstance(values, str):
-        values = [values]
-    return {str(v).strip() for v in values if str(v).strip()}
+def get_prompt_hidden_skill_names(platform: str | None = None) -> Set[str]:
+    """Read skill names hidden from the prompt index but still loadable.
+
+    This is intentionally separate from ``disabled``. A prompt-hidden skill is
+    omitted from fresh-session ``<available_skills>`` to reduce context bloat,
+    but ``skill_view(name)`` can still load it by exact name.
+    """
+    return _platform_scoped_skill_names(_load_skills_config(), "prompt_hidden", platform)
 
 
 # ── External skills directories ──────────────────────────────────────────

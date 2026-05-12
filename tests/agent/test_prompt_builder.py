@@ -354,6 +354,52 @@ class TestBuildSkillsSystemPrompt:
         assert "web-search" in result
         assert "old-tool" not in result
 
+    def test_excludes_prompt_hidden_skills_without_disabling_them(self, monkeypatch, tmp_path):
+        """Prompt-hidden skills are omitted from the index but remain loadable by name."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skills_dir = tmp_path / "skills" / "creative"
+        skills_dir.mkdir(parents=True)
+
+        visible_skill = skills_dir / "localbot-seo-monitoring"
+        visible_skill.mkdir()
+        (visible_skill / "SKILL.md").write_text(
+            "---\nname: localbot-seo-monitoring\ndescription: SEO ops\n---\n"
+        )
+
+        hidden_skill = skills_dir / "pixel-art"
+        hidden_skill.mkdir()
+        (hidden_skill / "SKILL.md").write_text(
+            "---\nname: pixel-art\ndescription: Pixel art\n---\n"
+        )
+
+        from unittest.mock import patch
+
+        with patch("agent.prompt_builder.get_prompt_hidden_skill_names", return_value={"pixel-art"}):
+            result = build_skills_system_prompt()
+
+        assert "localbot-seo-monitoring" in result
+        assert "pixel-art" not in result
+        assert (hidden_skill / "SKILL.md").exists()
+
+    def test_rebuilds_prompt_when_prompt_hidden_skills_change(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skill_dir = tmp_path / "skills" / "creative" / "pixel-art"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: pixel-art\ndescription: Pixel art\n---\n"
+        )
+
+        first = build_skills_system_prompt()
+        assert "pixel-art" in first
+
+        (tmp_path / "config.yaml").write_text(
+            "skills:\n  prompt_hidden:\n    telegram: [pixel-art]\n"
+        )
+        monkeypatch.setenv("HERMES_PLATFORM", "telegram")
+
+        second = build_skills_system_prompt()
+        assert "pixel-art" not in second
+
     def test_rebuilds_prompt_when_disabled_skills_change(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         skill_dir = tmp_path / "skills" / "tools" / "cached-skill"

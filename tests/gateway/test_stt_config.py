@@ -114,3 +114,75 @@ async def test_prepare_inbound_message_text_transcribes_queued_voice_event():
     assert result is not None
     assert "queued voice transcript" in result
     assert "voice message" in result.lower()
+
+
+@pytest.mark.asyncio
+async def test_enrich_message_with_transcription_cleans_with_context_when_enabled():
+    from gateway.run import GatewayRunner
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = GatewayConfig(stt_enabled=True)
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"message": {"content": "Check Graper status and prioritize CH/PT lanes."}}
+
+    captured = {}
+
+    def fake_post(url, json, timeout):
+        captured["url"] = url
+        captured["json"] = json
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    with patch(
+        "tools.transcription_tools.transcribe_audio",
+        return_value={
+            "success": True,
+            "transcript": "check graper status and prioritize cheap pt lanes",
+            "provider": "local_command",
+        },
+    ), patch(
+        "hermes_cli.config.load_config",
+        return_value={
+            "stt": {
+                "cleanup": {
+                    "enabled": True,
+                    "provider": "ollama",
+                    "model": "qwen3.5:9b",
+                    "base_url": "http://localhost:11434",
+                }
+            }
+        },
+    ), patch("requests.post", side_effect=fake_post):
+        result = await runner._enrich_message_with_transcription(
+            "",
+            ["/tmp/voice.ogg"],
+            history=[{"role": "user", "content": "How are we on Graper and CH/PT lanes?"}],
+        )
+
+    assert "Check Graper status and prioritize CH/PT lanes." in result
+    assert "qwen3.5:9b" == captured["json"]["model"]
+    assert captured["json"]["think"] is False
+    assert "How are we on Graper" in captured["json"]["messages"][1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_voice_cleanup_falls_back_to_raw_transcript_on_ollama_failure():
+    from gateway.run import GatewayRunner
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+
+    with patch(
+        "hermes_cli.config.load_config",
+        return_value={"stt": {"cleanup": {"enabled": True, "model": "qwen3.5:9b"}}},
+    ), patch("requests.post", side_effect=RuntimeError("ollama unavailable")):
+        result = await runner._cleanup_voice_transcript(
+            "raw transcript survives",
+            history=[{"role": "user", "content": "prior context"}],
+        )
+
+    assert result == "raw transcript survives"

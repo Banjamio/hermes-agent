@@ -6305,6 +6305,7 @@ class GatewayRunner:
                 message_text = await self._enrich_message_with_transcription(
                     message_text,
                     audio_paths,
+                    history=history,
                 )
                 _stt_fail_markers = (
                     "No STT provider",
@@ -12418,6 +12419,7 @@ class GatewayRunner:
         self,
         user_text: str,
         audio_paths: List[str],
+        history: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         """
         Auto-transcribe user voice/audio messages using the configured STT provider
@@ -12451,6 +12453,11 @@ class GatewayRunner:
                 result = await asyncio.to_thread(transcribe_audio, path)
                 if result["success"]:
                     transcript = result["transcript"]
+                    transcript = await self._cleanup_voice_transcript(
+                        transcript,
+                        history=history or [],
+                        caption=user_text,
+                    )
                     enriched_parts.append(
                         f'[The user sent a voice message~ '
                         f'Here\'s what they said: "{transcript}"]'
@@ -12498,6 +12505,131 @@ class GatewayRunner:
                 return f"{prefix}\n\n{user_text}"
             return prefix
         return user_text
+
+    async def _cleanup_voice_transcript(
+        self,
+        transcript: str,
+        *,
+        history: Optional[List[Dict[str, Any]]] = None,
+        caption: str = "",
+    ) -> str:
+        """Optionally clean STT output with a local LLM before the main agent sees it.
+
+        This is intentionally a best-effort preprocessor. If Ollama or the
+        configured cleanup model is unavailable, the raw STT transcript is kept
+        so voice input never fails just because cleanup failed.
+        """
+        raw = (transcript or "").strip()
+        if not raw:
+            return raw
+
+        try:
+            from hermes_cli.config import load_config
+            from utils import is_truthy_value
+
+            cfg = load_config()
+            cleanup_cfg = cfg_get(cfg, "stt", "cleanup", default={})
+            if not isinstance(cleanup_cfg, dict):
+                cleanup_cfg = {}
+            if not is_truthy_value(cleanup_cfg.get("enabled", False), default=False):
+                return raw
+
+            provider = str(cleanup_cfg.get("provider") or "ollama").strip().lower()
+            model = str(cleanup_cfg.get("model") or "qwen3.5:9b").strip()
+            base_url = str(cleanup_cfg.get("base_url") or "http://localhost:11434").strip().rstrip("/")
+            timeout = float(cleanup_cfg.get("timeout", 120))
+            max_context_chars = int(cleanup_cfg.get("max_context_chars", 1800))
+            max_transcript_chars = int(cleanup_cfg.get("max_transcript_chars", 8000))
+        except Exception as exc:
+            logger.debug("Voice transcript cleanup config unavailable: %s", exc)
+            return raw
+
+        if provider != "ollama" or not model:
+            return raw
+
+        transcript_for_prompt = raw[:max_transcript_chars]
+        context = self._voice_cleanup_context(history or [], max_chars=max_context_chars)
+        caption = (caption or "").strip()
+
+        system_prompt = (
+            "You clean and lightly condense Ben's speech-to-text transcripts before they are passed to Hermes. "
+            "Return only the cleaned user utterance, with no preface, no markdown wrapper, no reasoning, and no answer. "
+            "Preserve every actionable request, constraint, decision, name, number, URL, command, and uncertainty. "
+            "Fix obvious STT mistakes, punctuation, casing, filler, and false starts. "
+            "Shorten when safe by removing repetition, filler, abandoned phrasing, and rambling setup. "
+            "Do not summarize away nuance or turn the utterance into assistant notes. Keep it in the user's voice. "
+            "Use recent conversation context only to resolve likely misheard words or references. "
+            "Do not add facts that are not in the transcript. If unsure, keep the original wording. "
+            "Critical vocabulary: localbot is lowercase; Graper is spelled Graper, not Grape ER; "
+            "Herbie, Hermes, submitter, Fokusbloks, Qwen, Ollama; CH/PT/DE/FR/NL/IE are market lanes."
+        )
+        user_prompt = (
+            f"Recent context:\n{context or '(none)'}\n\n"
+            f"Caption typed with the voice message:\n{caption or '(none)'}\n\n"
+            f"Raw STT transcript:\n{transcript_for_prompt}\n\n"
+            "Cleaned transcript:"
+        )
+
+        def _call_ollama() -> str:
+            import requests
+
+            response = requests.post(
+                f"{base_url}/api/chat",
+                json={
+                    "model": model,
+                    "stream": False,
+                    "think": False,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "options": {
+                        "temperature": 0.1,
+                        "top_p": 0.9,
+                        "num_ctx": 8192,
+                        "num_predict": int(cleanup_cfg.get("num_predict", 1200)),
+                    },
+                },
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            data = response.json()
+            return str((data.get("message") or {}).get("content") or "").strip()
+
+        try:
+            cleaned = await asyncio.to_thread(_call_ollama)
+        except Exception as exc:
+            logger.warning("Voice transcript cleanup failed with %s: %s", model, exc)
+            return raw
+
+        cleaned = cleaned.strip().strip('"')
+        if not cleaned:
+            return raw
+        # Guard against the cleaner accidentally answering instead of cleaning.
+        if len(cleaned) > max(len(raw) * 3, len(raw) + 2000):
+            logger.warning("Voice transcript cleanup output looked too long; keeping raw transcript")
+            return raw
+        return cleaned
+
+    @staticmethod
+    def _voice_cleanup_context(history: List[Dict[str, Any]], *, max_chars: int = 1800) -> str:
+        """Render a small recent-history snippet for context-aware voice cleanup."""
+        if not history or max_chars <= 0:
+            return ""
+        rendered: List[str] = []
+        for message in history[-8:]:
+            role = str(message.get("role") or "").strip() or "message"
+            content = message.get("content")
+            if isinstance(content, list):
+                content = " ".join(str(part.get("text") if isinstance(part, dict) else part) for part in content)
+            text = re.sub(r"\s+", " ", str(content or "")).strip()
+            if not text:
+                continue
+            rendered.append(f"{role}: {text[:500]}")
+        context = "\n".join(rendered)
+        if len(context) <= max_chars:
+            return context
+        return context[-max_chars:]
 
     def _build_process_event_source(self, evt: dict):
         """Resolve the canonical source for a synthetic background-process event.
